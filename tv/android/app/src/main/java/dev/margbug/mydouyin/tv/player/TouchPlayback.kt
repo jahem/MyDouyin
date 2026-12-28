@@ -821,6 +821,23 @@ internal interface VerticalPan {
     }
 }
 
+/**
+ * 长按加速中把竖向拖动接过来的一层（见 [BoostLock]，对齐微信视频号）: 按住够久之后 [holding] 为真，
+ * 之后的竖向拖动只会提示或锁住倍速，绝不切条。阈值判定在 [boostSlideAt]，这里只做回报。
+ */
+internal interface VerticalHold {
+    val holding: Boolean
+
+    /** 这一下已经锁上：后续位移不再处理。 */
+    val locked: Boolean
+
+    /** 位移过了锁定阈值。 */
+    fun lock()
+
+    /** 位移过提示阈值但还没到锁定：胶囊切「下滑锁定」。 */
+    fun hint()
+}
+
 /** What a tap or a double tap on a phone player's picture does (#868). */
 internal enum class StageTap { PLAY_PAUSE, TOGGLE_CONTROLS, LIKE, SEEK, NONE }
 
@@ -884,6 +901,8 @@ internal fun TouchStageGestures(
      * the landscape phone feed's brightness and volume at its sides (#1081).
      */
     verticalPan: ((at: Offset, stage: IntSize) -> VerticalPan?)? = null,
+    /** 长按加速中接管竖向拖动的那一层（BoostLock）；null 表示这个画面没有长按加速。 */
+    verticalHold: VerticalHold? = null,
     /** What a horizontal drag from anywhere moves instead of seeking or [onSideways]: a 图文 post's pictures (#1388). */
     sidewaysPan: SidewaysPan? = null,
     /** The page a leftward drag from this zone pulls in, instead of [onSideways] on release (#1660). */
@@ -894,6 +913,7 @@ internal fun TouchStageGestures(
     val sideways by rememberUpdatedState(onSideways)
     val seeksAt by rememberUpdatedState(seeksFrom)
     val panFrom by rememberUpdatedState(verticalPan)
+    val holdLayer by rememberUpdatedState(verticalHold)
     val panSideways by rememberUpdatedState(sidewaysPan)
     val pullsPage by rememberUpdatedState(pageFrom)
     val tap by rememberUpdatedState(onTap)
@@ -915,6 +935,25 @@ internal fun TouchStageGestures(
                 ?: return@awaitEachGesture
             val delta = first.position - down.position
             if (abs(delta.y) >= abs(delta.x)) {
+                // 长按加速中：这次竖向拖动是「下滑锁倍速」的台阶，不切条（BoostLock）。
+                val hold = holdLayer
+                if (hold != null && hold.holding) {
+                    val hintPx = BoostSlideHintDp.dp.toPx()
+                    val lockPx = BoostSlideLockDp.dp.toPx()
+                    fun slideTo(dy: Float) {
+                        when (boostSlideAt(dy, hintPx, lockPx)) {
+                            BoostSlide.LOCK -> if (!hold.locked) hold.lock()
+                            BoostSlide.HINT -> if (!hold.locked) hold.hint()
+                            BoostSlide.SPEED -> Unit
+                        }
+                    }
+                    slideTo(delta.y)
+                    drag(first.id) {
+                        slideTo(it.position.y - down.position.y)
+                        it.consume()
+                    }
+                    return@awaitEachGesture
+                }
                 if (!shortFeed && !live || !stepsAt(down.position)) return@awaitEachGesture
                 panFrom?.invoke(down.position, size)?.let { pan ->
                     pan.move(delta.y)

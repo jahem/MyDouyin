@@ -20,3 +20,8 @@ testdata/weread/webindex.html
 testdata/weread/all_strings.txt
 testdata/weread/emu_gensig*.py
 testdata/weread/jni_sig.py
+
+# Android release signing material (never commit)
+*.jks
+*.keystore
+keystore.properties

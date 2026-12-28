@@ -2047,8 +2047,10 @@ private fun ShortVideoStage(
                 }
             }
         }
-        if (pb.boosted) {
+        val boostTip = pb.boostTip ?: BoostTip.SPEED.takeIf { pb.boosted }
+        if (boostTip != null) {
             SpeedBoostBadge(
+                boostTip,
                 Modifier.align(Alignment.TopCenter)
                     .then(
                         if (isTv) Modifier
@@ -2064,15 +2066,29 @@ private fun ShortVideoStage(
     }
 }
 
-/** The one hold-for-2× badge every player shows, short feed and long player alike (#985). */
+/**
+ * The one hold-for-2× capsule every player shows, short feed and long player alike (#985), in the
+ * three states of [BoostLock]: 加速中「2× 倍速中」→ 下滑「下滑锁定」→「已锁定 / 再次长按解锁」.
+ * The sub line only exists once locked, as on 视频号.
+ */
 @Composable
-internal fun SpeedBoostBadge(modifier: Modifier = Modifier) {
-    Row(
+internal fun SpeedBoostBadge(tip: BoostTip = BoostTip.SPEED, modifier: Modifier = Modifier) {
+    Column(
         modifier.background(Color(0x99000000), RoundedCornerShape(20.dp)).padding(horizontal = 16.dp, vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
+        horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        GlyphIcon(Glyph.FastForward, Color.White, Modifier.padding(end = 6.dp), size = 16.dp)
-        Text("2× 倍速中", style = MaterialTheme.typography.labelLarge, color = Color.White)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            GlyphIcon(Glyph.FastForward, Color.White, Modifier.padding(end = 6.dp), size = 16.dp)
+            Text(tip.main, style = MaterialTheme.typography.labelLarge, color = Color.White)
+        }
+        if (tip.sub.isNotEmpty()) {
+            Text(
+                tip.sub,
+                style = MaterialTheme.typography.labelSmall,
+                color = Color(0x80FFFFFF),
+                modifier = Modifier.padding(top = 1.dp),
+            )
+        }
     }
 }
 

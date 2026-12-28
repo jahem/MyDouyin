@@ -137,6 +137,12 @@ import dev.margbug.mydouyin.tv.player.DanmakuLayer
 import dev.margbug.mydouyin.tv.player.LiveGridMode
 import dev.margbug.mydouyin.tv.player.LiveTile
 import dev.margbug.mydouyin.tv.player.MultiLivePlayerPool
+import dev.margbug.mydouyin.tv.player.BOOST_HOLD_MS
+import dev.margbug.mydouyin.tv.player.BoostRelease
+import dev.margbug.mydouyin.tv.player.BoostSlide
+import dev.margbug.mydouyin.tv.player.BoostSlideHintDp
+import dev.margbug.mydouyin.tv.player.BoostSlideLockDp
+import dev.margbug.mydouyin.tv.player.BoostTip
 import dev.margbug.mydouyin.tv.player.PipButton
 import dev.margbug.mydouyin.tv.player.PlaybackController
 import dev.margbug.mydouyin.tv.player.SpeedBoostBadge
@@ -146,6 +152,8 @@ import dev.margbug.mydouyin.tv.player.TouchLock
 import dev.margbug.mydouyin.tv.player.TouchPlayerOrientation
 import dev.margbug.mydouyin.tv.player.TouchPlayerSurface
 import dev.margbug.mydouyin.tv.player.activeChapterIndex
+import dev.margbug.mydouyin.tv.player.boostRelease
+import dev.margbug.mydouyin.tv.player.boostSlideAt
 import dev.margbug.mydouyin.tv.player.drawChapterMarks
 import dev.margbug.mydouyin.tv.player.longStageTap
 import dev.margbug.mydouyin.tv.player.playerWheel
@@ -289,7 +297,7 @@ internal const val LONG_STAGE_TAG = "phone_long_stage"
 internal const val LONG_PANEL_TAG = "phone_long_panel"
 internal const val LONG_PANEL_TAB_BAR_TAG = "phone_long_panel_tab_bar"
 internal const val LONG_PORTRAIT_GRABBER_TAG = "phone_long_portrait_grabber"
-internal const val LONG_PRESS_BOOST_MS = 300L
+internal const val LONG_PRESS_BOOST_MS = BOOST_HOLD_MS
 
 private sealed interface LongSheet {
     data object More : LongSheet
@@ -645,8 +653,12 @@ fun PhoneLongPlayerScreen(vm: AppViewModel, state: RemoteState.LongPlayer) {
                     }
                     // A station's card already says it is connecting or buffering; only an error covers it.
                     if (!station || pb.error != null) StageStatus(vm, pb, state.live, Modifier.align(Alignment.Center))
-                    if (pb.boosted) {
-                        SpeedBoostBadge(Modifier.align(Alignment.TopCenter).padding(top = if (fullscreen) 56.dp else 44.dp))
+                    val boostTip = pb.boostTip ?: BoostTip.SPEED.takeIf { pb.boosted }
+                    if (boostTip != null) {
+                        SpeedBoostBadge(
+                            boostTip,
+                            Modifier.align(Alignment.TopCenter).padding(top = if (fullscreen) 56.dp else 44.dp),
+                        )
                     }
                     pb.sponsorSkip?.let { skip ->
                         SponsorSkipPill(skip, pb::undoSponsorSkip, Modifier.align(Alignment.BottomEnd).padding(end = 12.dp, bottom = if (fullscreen) 96.dp else 52.dp))
@@ -964,19 +976,50 @@ private fun BoxScope.StageGestureLayer(
                 }
                 when (outcome) {
                     0 -> {
-                        // Held still: a temporary 2× on video, nothing on live.
-                        val boost = !live && pb.session?.isLive == false
-                        if (boost) {
+                        // Held still: a temporary 2× on video, nothing on live. 加速中继续下滑 → 锁 2× (BoostLock).
+                        val boostable = !live && pb.session?.isLive == false
+                        var holdActive = false
+                        var lockedNow = false
+                        if (boostable) {
                             press()
-                            pb.boost(true)
+                            if (pb.speedLocked) {
+                                // 已锁定：这一按是「准备解锁」，倍速已经 2×，只在胶囊里提示松手会怎样。
+                                pb.showBoostTip(BoostTip.LOCKED)
+                            } else {
+                                holdActive = true
+                                pb.boost(true)
+                                pb.showBoostTip(BoostTip.SPEED)
+                            }
                         }
+                        val hintPx = BoostSlideHintDp.dp.toPx()
+                        val lockPx = BoostSlideLockDp.dp.toPx()
                         try {
                             do {
                                 val event = awaitPointerEvent()
                                 event.changes.forEach { it.consume() }
+                                if (boostable && !pb.speedLocked && !lockedNow) {
+                                    val dy = event.changes.firstOrNull { it.id == down.id }
+                                        ?.let { it.position.y - down.position.y } ?: 0f
+                                    when (boostSlideAt(dy, hintPx, lockPx)) {
+                                        BoostSlide.LOCK -> {
+                                            lockedNow = true
+                                            press()
+                                            pb.lockBoost()
+                                        }
+                                        BoostSlide.HINT -> pb.showBoostTip(BoostTip.SLIDE_HINT)
+                                        BoostSlide.SPEED -> Unit
+                                    }
+                                }
                             } while (event.changes.any { it.pressed })
                         } finally {
-                            if (boost) pb.boost(false)
+                            when (boostRelease(pb.speedLocked, lockedNow)) {
+                                BoostRelease.KEEP_LOCKED -> Unit
+                                BoostRelease.UNLOCK -> pb.unlockBoost()
+                                BoostRelease.RELEASE -> {
+                                    if (holdActive) pb.boost(false)
+                                    pb.showBoostTip(null)
+                                }
+                            }
                         }
                     }
                     2 -> {

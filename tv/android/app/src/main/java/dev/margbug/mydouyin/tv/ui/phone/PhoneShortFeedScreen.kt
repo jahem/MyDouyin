@@ -108,6 +108,8 @@ import dev.margbug.mydouyin.tv.core.isUserCard
 import dev.margbug.mydouyin.tv.core.photoCount
 import dev.margbug.mydouyin.tv.image.downloadCover
 import dev.margbug.mydouyin.tv.player.AudioLaneKind
+import dev.margbug.mydouyin.tv.player.BoostRelease
+import dev.margbug.mydouyin.tv.player.BoostTip
 import dev.margbug.mydouyin.tv.player.DanmakuLayer
 import dev.margbug.mydouyin.tv.player.FeedPoolEntry
 import dev.margbug.mydouyin.tv.player.PhoneFeedPlayerPool
@@ -125,8 +127,10 @@ import dev.margbug.mydouyin.tv.player.StageTap
 import dev.margbug.mydouyin.tv.player.TouchStageGestures
 import dev.margbug.mydouyin.tv.player.shortFeedTap
 import dev.margbug.mydouyin.tv.player.TouchStageLayout
+import dev.margbug.mydouyin.tv.player.VerticalHold
 import dev.margbug.mydouyin.tv.player.VerticalPan
 import dev.margbug.mydouyin.tv.player.WarmSlotFrame
+import dev.margbug.mydouyin.tv.player.boostRelease
 import dev.margbug.mydouyin.tv.player.canOpenCreatorPage as canOpenDouyinCreatorPage
 import dev.margbug.mydouyin.tv.player.coverContentScale
 import dev.margbug.mydouyin.tv.player.feedPoolCapacity
@@ -320,8 +324,10 @@ private fun embeddedStageSlots(vm: AppViewModel): ShortStageSlots = remember(vm)
                         .touchDanmakuArea(header = if (vm.settings.danmakuBelowHeader && !headerHidden) EmbeddedHeaderHeight else 0.dp),
                 )
                 // The hold for 2× shows its badge here too, under the shell's header (#1070).
-                if (pb.boosted) {
+                val boostTip = pb.boostTip ?: BoostTip.SPEED.takeIf { pb.boosted }
+                if (boostTip != null) {
                     SpeedBoostBadge(
+                        boostTip,
                         Modifier.align(Alignment.TopCenter)
                             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
                             .padding(top = EmbeddedHeaderHeight + 12.dp),
@@ -578,7 +584,8 @@ private fun ShortFeedContent(vm: AppViewModel, host: ShortFeedHost, slots: Short
         )
         var holdingBoost by remember { mutableStateOf(false) }
         LaunchedEffect(session?.sessionId, holdingBoost, live) {
-            if (holdingBoost && !live && session != null && !pb.boosted) pb.boost(true)
+            // 锁倍速期间别再把它按起来：锁的是 2×，靠长按解锁，不是靠重新按住（BoostLock）。
+            if (holdingBoost && !live && session != null && !pb.boosted && !pb.speedLocked) pb.boost(true)
         }
         DisposableEffect(pb) {
             onDispose {
@@ -949,6 +956,8 @@ private fun StageGestures(
     val doubleTapLikes by rememberUpdatedState(vm.settings.doubleTapLike)
     val singleTapToggles by rememberUpdatedState(tapTogglesControls)
     val prevEpisode = previousEpisodeInfo(pb.session)
+    // 长按加速中下滑锁倍速（BoostLock）: 外层这一层立起按住态，子层竖向手势按阈值回报。
+    val hold = remember(pb) { FeedHoldSlide(pb) }
     Box(
         modifier.pointerInput(pb, live) {
             var boosted = false
@@ -971,9 +980,16 @@ private fun StageGestures(
                         if (pb.session != null) {
                             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                             if (!bound.run(gestures.resolve(QuadrantGesture.LONG_PRESS, at, size), at)) {
-                                boosted = true
-                                holdBoostChange(true)
-                                pb.boost(true)
+                                if (pb.speedLocked) {
+                                    // 已锁定：这一按是「准备解锁」，倍速已经 2×，只在胶囊里提示松手会怎样。
+                                    pb.showBoostTip(BoostTip.LOCKED)
+                                } else {
+                                    boosted = true
+                                    hold.holding = true
+                                    holdBoostChange(true)
+                                    pb.boost(true)
+                                    pb.showBoostTip(BoostTip.SPEED)
+                                }
                             }
                         }
                     }
@@ -982,11 +998,30 @@ private fun StageGestures(
                     try {
                         tryAwaitRelease()
                     } finally {
-                        if (boosted) {
-                            boosted = false
-                            holdBoostChange(false)
-                            pb.boost(false)
+                        // 松手三态（BoostLock）: 这次刚锁上的保持，锁定态的这一按算解锁，普通加速回原倍速。
+                        when (boostRelease(pb.speedLocked, hold.lockedNow)) {
+                            BoostRelease.KEEP_LOCKED -> if (boosted) {
+                                boosted = false
+                                holdBoostChange(false)
+                            }
+                            BoostRelease.UNLOCK -> {
+                                if (boosted) {
+                                    boosted = false
+                                    holdBoostChange(false)
+                                }
+                                pb.unlockBoost()
+                            }
+                            BoostRelease.RELEASE -> {
+                                if (boosted) {
+                                    boosted = false
+                                    holdBoostChange(false)
+                                    pb.boost(false)
+                                }
+                                pb.showBoostTip(null)
+                            }
                         }
+                        hold.holding = false
+                        hold.lockedNow = false
                     }
                 },
             )
@@ -999,8 +1034,28 @@ private fun StageGestures(
             previousEpisodeDurationMs = prevEpisode?.durationMs ?: 0L,
             onRewindPreviousEpisode = if (prevEpisode != null) vm::rewindToPreviousEpisode else null,
             stepsFrom = stepsFrom, slide = slide, onSideways = onSideways, seeksFrom = seeksFrom,
-            verticalPan = verticalPan, sidewaysPan = photos, pageFrom = pageFrom,
+            verticalPan = verticalPan, verticalHold = hold, sidewaysPan = photos, pageFrom = pageFrom,
         )
+    }
+}
+
+/**
+ * 长按加速中下滑锁倍速（见 `BoostLock`）: 按住态立起来后，子层的竖向拖动只走提示/锁定两级，
+ * 不再切条；锁上之后这一下继续拖也不再理。
+ */
+private class FeedHoldSlide(private val pb: PlaybackController) : VerticalHold {
+    override var holding = false
+    var lockedNow = false
+    override val locked: Boolean get() = lockedNow || pb.speedLocked
+    override fun lock() {
+        if (lockedNow) return
+        lockedNow = true
+        pb.lockBoost()
+    }
+
+    override fun hint() {
+        if (lockedNow) return
+        pb.showBoostTip(BoostTip.SLIDE_HINT)
     }
 }
 

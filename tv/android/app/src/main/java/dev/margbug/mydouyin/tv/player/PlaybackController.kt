@@ -188,10 +188,23 @@ class PlaybackController(
     /** A held 2× (long press, held →) plays over [speed] and hands back to it on release. */
     var boosted by mutableStateOf(false)
         private set
+
+    /**
+     * 长按加速中下滑锁住的 2×：松手也不回落，再次长按才解锁（对齐微信视频号，见 [BoostLock]）。
+     * 不复用 [boosted]，因为它会在换源、后台、睡眠这些地方被复位。
+     */
+    var speedLocked by mutableStateOf(false)
+        private set
+
+    /** 长按加速胶囊此刻的文案，null 表示收起；锁定提示由 [showBoostTip] 定时收起。 */
+    var boostTip by mutableStateOf<BoostTip?>(null)
+        private set
+    private var boostTipHide: Job? = null
+
     internal val rate: Float
         get() = when {
             !session?.photos.isNullOrEmpty() -> 1f // music under pictures (#1388)
-            boosted -> BOOST_SPEED
+            boosted || speedLocked -> BOOST_SPEED
             else -> speed
         }
     private var placeholderAspect by mutableFloatStateOf(16f / 9f)
@@ -523,6 +536,8 @@ class PlaybackController(
         if (!sameItem || session.isLive) {
             speedOverride = null
             boosted = false
+            speedLocked = false
+            showBoostTip(null)
         }
         if (!sameItem) {
             sponsorDone.clear()
@@ -615,6 +630,8 @@ class PlaybackController(
         liveEchoes.clear()
         speedOverride = null
         boosted = false
+        speedLocked = false
+        showBoostTip(null)
         resetLiveRecovery()
         vodStreamReady = false
         vodStreamRecoveryKey = null
@@ -1160,6 +1177,8 @@ class PlaybackController(
         pausedForSleep = true
         resumePlaying = false
         boosted = false
+        speedLocked = false
+        showBoostTip(null)
         player?.let {
             it.setPlaybackSpeed(speed)
             it.playWhenReady = false
@@ -1183,6 +1202,8 @@ class PlaybackController(
         val p = player
         resumePlaying = false
         boosted = false
+        speedLocked = false
+        showBoostTip(null)
         isPlaying = false
         buffering = false
         if (p != null) {
@@ -1295,8 +1316,45 @@ class PlaybackController(
     }
 
     fun boost(on: Boolean) {
-        boosted = on && session?.isLive != true && session?.photos.isNullOrEmpty()
+        boosted = on && canBoost()
         player?.setPlaybackSpeed(rate)
+    }
+
+    /** Whether this session takes a held/locked 2× at all: not live, not a photo post. */
+    private fun canBoost(): Boolean = session?.isLive != true && session?.photos.isNullOrEmpty()
+
+    /**
+     * 长按加速中下滑过阈值：锁住当前 2×（见 [BoostLock]）。锁定期间不结算 [boosted]，让 [rate] 稳定在 2×；
+     * 胶囊照视频号的样子提示 1 秒后收起，锁定本身保留。
+     */
+    fun lockBoost() {
+        if (!canBoost()) return
+        boosted = false
+        speedLocked = true
+        player?.setPlaybackSpeed(rate)
+        showBoostTip(BoostTip.LOCKED, autoHideMs = 1000L)
+    }
+
+    /** 锁定态下再次长按松手：回到用户自己的倍速。 */
+    fun unlockBoost() {
+        if (!speedLocked) return
+        speedLocked = false
+        boostTipHide?.cancel()
+        boostTip = null
+        player?.setPlaybackSpeed(rate)
+    }
+
+    /** 长按加速胶囊：null 收起；[autoHideMs] 到点自己收，锁定的倍速不受影响。 */
+    fun showBoostTip(tip: BoostTip?, autoHideMs: Long = 0L) {
+        boostTipHide?.cancel()
+        boostTipHide = null
+        boostTip = tip
+        if (tip != null && autoHideMs > 0) {
+            boostTipHide = scope.launch {
+                delay(autoHideMs)
+                boostTip = null
+            }
+        }
     }
 
     fun positionMs(): Long = player?.currentPosition ?: resumeAtMs

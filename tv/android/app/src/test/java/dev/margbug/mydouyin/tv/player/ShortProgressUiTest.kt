@@ -275,6 +275,15 @@ class ShortProgressUiTest {
     @Test
     fun longStagePreviewsUntilReleaseAndCancelsWithoutSeeking() = exerciseStageSeek(short = false)
 
+    /** 长按加速中继续下滑锁住 2×（视频号同款，见 [BoostLock]），松手保持、再长按解锁；长短两处播放页同一口径。 */
+    @Test
+    @Config(qualifiers = "sw412dp-w412dp-h915dp-port-xhdpi")
+    fun shortStageHoldSlideLocksTheTwoTimesSpeed() = exerciseBoostLock(short = true)
+
+    @Test
+    @Config(qualifiers = "sw412dp-w412dp-h915dp-port-xhdpi")
+    fun longStageHoldSlideLocksTheTwoTimesSpeed() = exerciseBoostLock(short = false)
+
     @Test
     @Config(qualifiers = "sw412dp-w412dp-h915dp-port-xhdpi")
     fun chapterSwitchOnPhone() = exerciseChapterSwitch(tv = false)
@@ -388,6 +397,64 @@ class ShortProgressUiTest {
             stage.performTouchInput { click(center) }
             composeRule.runOnIdle { assertTrue(player.playing) }
         }
+    }
+
+    /**
+     * 按住 500 ms 起 2×，按住继续下滑过 30dp 锁住；松手保持 2×，再长按一次松手才回原倍速。
+     * 短播和长播同时验证：短播的加速在外层、切条在内层，必须共用 [VerticalHold] 才不会滑成下一条。
+     */
+    private fun exerciseBoostLock(short: Boolean) {
+        val vm = createReadyVm()
+        val player = FakePlayerState(45_000L, 180_000L, playing = true)
+        val session = if (short) douyinSession() else douyinSession().copy(source = Mode.BILI, isVertical = false)
+        composeRule.setContent {
+            CompositionLocalProvider(LocalIsTv provides false) { AppRoot(vm) }
+        }
+        composeRule.runOnIdle {
+            attachPlayer(vm.playback, player.asExoPlayer())
+            vm.intent(if (short) UiIntent.PlayShort else UiIntent.PlayLong(live = false))
+            vm.playback.applyOpenedState(session, PlayRequest(session.source, session.id))
+        }
+        val speedBefore = vm.playback.rate
+        val sessionBefore = vm.playback.session?.sessionId
+        val stage = composeRule.onRoot()
+        // 长播竖屏的画面只占上半屏，按住点要落在画面里；短播是整屏。
+        val at: TouchInjectionScope.() -> Offset = { Offset(centerX, height * (if (short) 0.4f else 0.15f)) }
+
+        stage.performTouchInput { down(at()) }
+        composeRule.mainClock.advanceTimeBy(800L)
+        composeRule.runOnIdle {
+            assertTrue("a hold plays at 2×", vm.playback.boosted)
+            assertEquals(2f, vm.playback.rate)
+        }
+        composeRule.onNodeWithText("2× 倍速中").assertExists()
+
+        stage.performTouchInput { moveBy(Offset(0f, height / 10f)) }
+        composeRule.mainClock.advanceTimeBy(50L)
+        composeRule.runOnIdle {
+            assertTrue("sliding down while held locks the 2×", vm.playback.speedLocked)
+            assertEquals(2f, vm.playback.rate)
+        }
+        composeRule.onNodeWithText("已锁定").assertExists()
+
+        stage.performTouchInput { up() }
+        composeRule.mainClock.advanceTimeBy(300L)
+        composeRule.runOnIdle {
+            assertTrue("lifting keeps the lock", vm.playback.speedLocked)
+            assertEquals(2f, vm.playback.rate)
+        }
+        if (short) assertEquals("a locked feed never slides to the next", sessionBefore, vm.playback.session?.sessionId)
+
+        // 锁定态的这一次长按是解锁：松手回原倍速，胶囊收起。
+        stage.performTouchInput { down(at()) }
+        composeRule.mainClock.advanceTimeBy(800L)
+        stage.performTouchInput { up() }
+        composeRule.mainClock.advanceTimeBy(300L)
+        composeRule.runOnIdle {
+            assertFalse("a second hold unlocks it", vm.playback.speedLocked)
+            assertEquals("unlocked back to the speed it had", speedBefore, vm.playback.rate)
+        }
+        composeRule.onNodeWithText("已锁定").assertDoesNotExist()
     }
 
     /** #1231: 双击快进/后退 off, a double tap at the long player's side seeks nothing; on, it seeks back 10 s. */
